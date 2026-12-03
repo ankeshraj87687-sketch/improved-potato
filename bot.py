@@ -2639,6 +2639,96 @@ class Database:
             await self.conn.execute("PRAGMA wal_checkpoint(FULL);")
             shutil.copy2(self.db_path, dest_path)
 
+    async def rebind_master_after_restore(
+        self,
+        current_master_id: int,
+        username: str,
+        first_name: str,
+        encrypted_token: str,
+        owner_id: int,
+    ) -> Optional[int]:
+        """
+        Safely migrates a restored DB from another Master Bot ID to the currently running Master Bot ID.
+        Preserves ALL customized ui_buttons (Premium Emojis), ui_screens, dm_templates, channels & stats.
+        Returns old_master_id if migrated, else None.
+        """
+        assert self.conn is not None
+        migrated_from: Optional[int] = None
+        async with self._write_lock:
+            cur = await self.conn.execute("SELECT bot_id FROM bots WHERE is_master = 1 LIMIT 1")
+            row = await cur.fetchone()
+            old_master_id = int(row["bot_id"]) if row else None
+
+            if old_master_id is not None and old_master_id != current_master_id:
+                migrated_from = old_master_id
+                await self.conn.execute("PRAGMA foreign_keys = OFF;")
+                try:
+                    # Remove any conflicting clone row that happens to match current_master_id
+                    await self.conn.execute("DELETE FROM bots WHERE bot_id = ?", (current_master_id,))
+                    # Rebind master row in bots table
+                    await self.conn.execute(
+                        """
+                        UPDATE bots
+                        SET bot_id = ?, username = ?, first_name = ?, encrypted_token = ?,
+                            owner_user_id = ?, admin_id = ?, is_master = 1, status = 'running',
+                            last_error = '', started_at = ?
+                        WHERE bot_id = ?
+                        """,
+                        (current_master_id, username, first_name, encrypted_token, owner_id, owner_id, utc_now_iso(), old_master_id),
+                    )
+                    # Migrate all child tables from old_master_id -> current_master_id
+                    child_tables = (
+                        "bot_admins",
+                        "bot_users",
+                        "bot_channels",
+                        "dm_templates",
+                        "channel_dm_overrides",
+                        "ui_screens",
+                        "ui_buttons",
+                        "bot_stats",
+                        "scheduled_dms",
+                        "scheduled_broadcasts",
+                        "campaigns",
+                        "bot_broadcast_logs",
+                    )
+                    for tbl in child_tables:
+                        await self.conn.execute(
+                            f"UPDATE OR REPLACE {tbl} SET bot_id = ? WHERE bot_id = ?",
+                            (current_master_id, old_master_id),
+                        )
+                    await self.conn.commit()
+                finally:
+                    await self.conn.execute("PRAGMA foreign_keys = ON;")
+            else:
+                # Same master ID or no master row existed — ensure current master row is valid & active
+                now = utc_now_iso()
+                await self.conn.execute(
+                    """
+                    INSERT INTO bots (
+                        bot_id, username, first_name, encrypted_token,
+                        owner_user_id, admin_id, is_master, status, last_error, created_at, started_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 1, 'running', '', ?, ?)
+                    ON CONFLICT(bot_id) DO UPDATE SET
+                        username = excluded.username,
+                        first_name = excluded.first_name,
+                        encrypted_token = excluded.encrypted_token,
+                        owner_user_id = excluded.owner_user_id,
+                        admin_id = excluded.admin_id,
+                        is_master = 1,
+                        status = 'running',
+                        last_error = '',
+                        started_at = excluded.started_at
+                    """,
+                    (current_master_id, username, first_name, encrypted_token, owner_id, owner_id, now, now),
+                )
+                await self.conn.commit()
+
+        self.master_bot_id = current_master_id
+        await self.preload_caches()
+        for bid in list(self._bots_cache.keys()):
+            await self.seed_bot_defaults(bid)
+        return migrated_from
+
 
 # ==============================================================================
 # SECTION 5: ASYNC DM ENGINE (3 TRIGGERS + OVERRIDES + DRIP + AUTO-DELETE)
@@ -3569,15 +3659,12 @@ class MultiBotManager:
         me = await master.get_me()
         self.master_bot_id = me.id
         enc_tok = self.crypto.encrypt(self.config.master_bot_token)
-        await self.db.upsert_bot(
-            bot_id=me.id,
+        await self.db.rebind_master_after_restore(
+            current_master_id=me.id,
             username=me.username or "MasterBot",
             first_name=me.first_name or "Master Bot",
             encrypted_token=enc_tok,
-            owner_user_id=self.config.owner_id,
-            admin_id=self.config.owner_id,
-            is_master=1,
-            status="running",
+            owner_id=self.config.owner_id,
         )
         await self._launch_runtime(me.id, master)
         self.logger.info("Master Bot @%s (%s) started.", me.username, me.id)
@@ -3585,7 +3672,7 @@ class MultiBotManager:
         # Start all approved clones marked 'running'
         for rec in self.db.get_all_bots_cached():
             bid = int(rec["bot_id"])
-            if bid == me.id:
+            if bid == me.id or int(rec.get("is_master", 0)) == 1:
                 continue
             if rec.get("status") == "running":
                 await self.start_bot(bid)
@@ -8487,7 +8574,10 @@ async def cmd_restore_db(message: Message, bot: Bot, bot_id: int) -> None:
         return
 
     status_msg = await message.answer("⏳ Downloading &amp; validating SQLite backup...")
-    tmp = os.path.join(tempfile.gettempdir(), f"restore_{int(time.time())}.db")
+    ts = int(time.time())
+    tmp = os.path.join(tempfile.gettempdir(), f"restore_{ts}.db")
+    rollback_copy = os.path.join(tempfile.gettempdir(), f"rollback_{ts}.db")
+    db_closed = False
     try:
         fi = await bot.get_file(rep.document.file_id)
         if not fi.file_path:
@@ -8499,9 +8589,13 @@ async def cmd_restore_db(message: Message, bot: Bot, bot_id: int) -> None:
             await safe_edit(status_msg, "❌ Invalid file: missing SQLite 3 header.")
             return
 
-        await safe_edit(status_msg, "🔄 Stopping clone bots &amp; swapping database...")
+        # Keep a live rollback snapshot of the current DB before swapping
+        await APP.db.create_backup_copy(rollback_copy)
+
+        await safe_edit(status_msg, "🔄 Stopping clone bots &amp; migrating database...")
         await APP.bot_manager.stop_all_clones()
         await APP.db.close()
+        db_closed = True
 
         for ext in ("-wal", "-shm"):
             p = APP.config.db_path + ext
@@ -8512,25 +8606,70 @@ async def cmd_restore_db(message: Message, bot: Bot, bot_id: int) -> None:
                     pass
         shutil.copy2(tmp, APP.config.db_path)
         await APP.db.connect()
+        db_closed = False
 
-        # Restart all clones marked running
+        # Rebind restored Master Bot data safely to THIS running Master Bot (fixes cross-bot restore crash!)
+        me = await bot.get_me()
+        enc_master_tok = APP.crypto.encrypt(APP.config.master_bot_token)
+        migrated_from = await APP.db.rebind_master_after_restore(
+            current_master_id=me.id,
+            username=me.username or "MasterBot",
+            first_name=me.first_name or "Master Bot",
+            encrypted_token=enc_master_tok,
+            owner_id=APP.config.owner_id,
+        )
+
+        # Restart all non-master clones marked running (never start old master or crash on bad token)
         restarted = 0
+        failed_clones = 0
         for rec in APP.db.get_all_bots_cached():
             bid = int(rec["bot_id"])
-            if bid != APP.bot_manager.master_bot_id and rec.get("status") == "running":
-                ok, _ = await APP.bot_manager.start_bot(bid)
-                if ok:
-                    restarted += 1
-        await safe_edit(status_msg, f"✅ <b>Database Restored Successfully!</b>\nAuto-restarted <b>{restarted}</b> running clone bot(s).")
+            if bid == me.id or int(rec.get("is_master", 0)) == 1:
+                continue
+            if rec.get("status") == "running":
+                try:
+                    ok, _ = await APP.bot_manager.start_bot(bid)
+                    if ok:
+                        restarted += 1
+                    else:
+                        failed_clones += 1
+                except Exception:
+                    failed_clones += 1
+
+        mig_note = (
+            f"\n🔄 Migrated Master Bot settings &amp; Premium Emojis from <code>{migrated_from}</code> → <code>{me.id}</code>."
+            if migrated_from
+            else ""
+        )
+        fail_note = f"\n⚠️ {failed_clones} clone(s) could not start (check token or ENCRYPTION_KEY)." if failed_clones else ""
+        await safe_edit(
+            status_msg,
+            f"✅ <b>Database Restored Successfully!</b>{mig_note}\n"
+            f"🤖 Auto-restarted <b>{restarted}</b> running clone bot(s).{fail_note}",
+        )
     except Exception as exc:
         APP.logger.error("Restore failed: %s", type(exc).__name__)
-        await safe_edit(status_msg, f"❌ Restore failed: <code>{html_lib.escape(type(exc).__name__)}</code>")
+        # Automatic rollback so Master Bot NEVER stays offline
+        try:
+            if not db_closed and APP.db.conn is not None:
+                await APP.db.close()
+            if os.path.exists(rollback_copy):
+                for ext in ("-wal", "-shm"):
+                    p = APP.config.db_path + ext
+                    if os.path.exists(p):
+                        os.remove(p)
+                shutil.copy2(rollback_copy, APP.config.db_path)
+            await APP.db.connect()
+        except Exception as rb_exc:
+            APP.logger.error("Rollback failed: %s", type(rb_exc).__name__)
+        await safe_edit(status_msg, f"❌ Restore failed (rolled back safely): <code>{html_lib.escape(type(exc).__name__)}</code>")
     finally:
-        if os.path.exists(tmp):
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
+        for fp in (tmp, rollback_copy):
+            if os.path.exists(fp):
+                try:
+                    os.remove(fp)
+                except OSError:
+                    pass
 
 
 # ==============================================================================
