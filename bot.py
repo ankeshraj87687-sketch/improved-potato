@@ -688,8 +688,11 @@ async def render_rich_message(
             disable_web_page_preview=disable_web_page_preview,
             protect_content=protect_content,
         )
-    except TelegramBadRequest:
-        # Fallback without HTML if admin entered malformed HTML tags
+    except TelegramBadRequest as exc:
+        low = str(exc).lower()
+        if any(p in low for p in ("chat not found", "user is deactivated", "bot can't initiate", "bot was blocked", "user_is_blocked")):
+            raise
+        # Fallback without HTML only if admin entered malformed HTML tags
         plain = re.sub(r"<[^>]+>", "", html_text or " ")
         return await bot.send_message(
             chat_id=chat_id,
@@ -1093,6 +1096,9 @@ class Database:
                 anti_spam_cooldown_sec INTEGER DEFAULT 2,
                 support_relay_enabled INTEGER DEFAULT 0,
                 leave_cooldown_sec INTEGER DEFAULT 21600,
+                unlimited_join_dm INTEGER DEFAULT 0,
+                auto_reply_join_post INTEGER DEFAULT 0,
+                unlimited_broadcast INTEGER DEFAULT 0,
                 created_at TEXT NOT NULL,
                 started_at TEXT
             );
@@ -1296,6 +1302,9 @@ class Database:
         migrations = [
             ("bots", "support_relay_enabled", "INTEGER DEFAULT 0"),
             ("bots", "leave_cooldown_sec", "INTEGER DEFAULT 21600"),
+            ("bots", "unlimited_join_dm", "INTEGER DEFAULT 0"),
+            ("bots", "auto_reply_join_post", "INTEGER DEFAULT 0"),
+            ("bots", "unlimited_broadcast", "INTEGER DEFAULT 0"),
             ("dm_templates", "drip_enabled", "INTEGER DEFAULT 0"),
             ("dm_templates", "drip_delay_sec", "INTEGER DEFAULT 600"),
             ("dm_templates", "drip_html_text", "TEXT DEFAULT ''"),
@@ -2544,10 +2553,14 @@ class Database:
 
     async def check_clone_broadcast_quota(self, bot_id: int, owner_id: int) -> Tuple[bool, int, str]:
         """
-        Enforces 1 broadcast every 15 days (max 2 per 30 days) for Clone Bot Admins.
+        Enforces 1 broadcast every 15 days (max 2 per 30 days) for Clone Bot Admins,
+        unless Owner enabled unlimited_broadcast for this bot.
         Returns (allowed, used_in_30d, status_message).
         """
         assert self.conn is not None
+        brec = self.get_bot_cached(bot_id)
+        if brec and int(brec.get("unlimited_broadcast", 0)) == 1:
+            return True, 0, "♾️ Unlimited (Enabled by Owner)"
         now = datetime.now(timezone.utc)
         cutoff_30d = (now - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
         cur = await self.conn.execute(
@@ -4846,20 +4859,21 @@ async def on_chat_join_request(join_req: ChatJoinRequest, bot_id: int, bot_recor
                 APP.dm_engine.spawn_bg(APP.dm_engine._approve_join_safe(b, bot_id, chat.id, user.id))
         return
 
-    # Feature 6: Leave-Loop / Trigger Spam Guard
-    cd_sec = int(bot_record.get("leave_cooldown_sec", 21600))
-    if not APP.leave_guard.allow(bot_id, chat.id, user.id, "join_request", cd_sec):
-        if auto_approve:
-            b = APP.bot_manager.get_bot(bot_id)
-            if b:
-                APP.dm_engine.spawn_bg(APP.dm_engine._approve_join_safe(b, bot_id, chat.id, user.id))
-        return
+    # Owner Override: Unlimited Repeat Join DM bypasses cooldown completely!
+    if int(bot_record.get("unlimited_join_dm", 0)) != 1:
+        cd_sec = int(bot_record.get("leave_cooldown_sec", 21600))
+        if not APP.leave_guard.allow(bot_id, chat.id, user.id, "join_request", cd_sec):
+            if auto_approve:
+                b = APP.bot_manager.get_bot(bot_id)
+                if b:
+                    APP.dm_engine.spawn_bg(APP.dm_engine._approve_join_safe(b, bot_id, chat.id, user.id))
+            return
 
     APP.dm_engine.enqueue_nowait(
         DMJob(
             bot_id=bot_id,
             trigger_type="join_request",
-            target_chat_id=join_req.user_chat_id,
+            target_chat_id=join_req.user_chat_id or user.id,
             user_id=user.id,
             first_name=user.first_name or "User",
             username=user.username or "",
@@ -4914,7 +4928,11 @@ async def on_chat_member_leave(event: ChatMemberUpdated, bot_id: int, bot_record
 # -------------------- FEATURE 5: 2-WAY LIVE SUPPORT RELAY --------------------
 
 
-@user_router.message(StateFilter(None), F.chat.type == ChatType.PRIVATE, ~F.text.startswith("/"))
+@user_router.message(
+    StateFilter(None),
+    F.chat.type == ChatType.PRIVATE,
+    lambda m: not (m.text and m.text.startswith("/")),
+)
 async def on_user_support_relay(
     message: Message,
     bot: Bot,
@@ -4922,15 +4940,52 @@ async def on_user_support_relay(
     bot_record: Dict[str, Any],
     is_bot_admin: bool,
 ) -> None:
+    user = message.from_user
+    if user is None or user.is_bot:
+        return
+
+    # Owner-controlled per-bot feature: Any message from user -> auto-send Join Request DM post!
+    if not is_bot_admin and int(bot_record.get("auto_reply_join_post", 0)) == 1:
+        tpl = APP.db.get_template_cached(bot_id, "join_request")
+        if tpl:
+            fname = html_lib.escape(user.first_name or "User")
+            uname = f"@{user.username}" if user.username else fname
+            html_text = safe_format_template(
+                tpl.get("html_text", ""),
+                first_name=fname,
+                full_name=fname,
+                username=html_lib.escape(uname),
+                mention=f'<a href="tg://user?id={user.id}">{fname}</a>',
+                user_id=str(user.id),
+                channel_title=html_lib.escape(bot_record.get("brand_name", "AutoDM Pro")),
+                bot_name=html_lib.escape(bot_record.get("username", "")),
+                brand_name=html_lib.escape(bot_record.get("brand_name", "AutoDM Pro")),
+            )
+            kb = build_custom_buttons_markup(tpl.get("buttons_json", "[]"))
+            try:
+                sent = await render_rich_message(
+                    bot=bot,
+                    chat_id=message.chat.id,
+                    html_text=html_text,
+                    media_file_id=tpl.get("media_file_id"),
+                    media_type=tpl.get("media_type"),
+                    reply_markup=kb,
+                    disable_web_page_preview=bool(int(tpl.get("disable_web_preview", 1))),
+                    protect_content=bool(int(tpl.get("protect_content", 0))),
+                )
+                APP.db.bump_stat(bot_id, "join_dms_sent", 1)
+                auto_del = int(tpl.get("auto_delete_sec", 0))
+                if sent and auto_del > 0:
+                    APP.dm_engine.spawn_bg(APP.dm_engine._auto_delete_after(bot, message.chat.id, sent.message_id, auto_del))
+            except Exception:
+                pass
+
     if is_bot_admin:
         return
     if not int(bot_record.get("support_relay_enabled", 0)):
         return
     admin_id = int(bot_record.get("admin_id", 0))
     if not admin_id:
-        return
-    user = message.from_user
-    if user is None:
         return
 
     uname = f"@{user.username}" if user.username else "No username"
@@ -7905,6 +7960,9 @@ async def _render_bm_inspector(bot: Bot, chat_id: int, msg_id: Optional[int], ta
         f"Real Users: <b>{s['total_users']:,}</b> (Reachable: <b>{s['reachable_users']:,}</b> | 24h Active: <b>{s['active_24h']:,}</b>)\n"
         f"Connected Channels: <b>{s['total_channels']:,}</b>\n"
         f"All-Time DMs Sent: <b>{s['all_time_dms']:,}</b> (Join: {s['join_dms_all']:,} | Leave: {s['leave_dms_all']:,} | Start: {s['start_dms_all']:,})\n"
+        f"♾️ Repeat Join DM: <b>{'ON 🟢 (Unlimited)' if int(rec.get('unlimited_join_dm', 0)) else 'OFF 🔴 (Cooldown)'}</b>\n"
+        f"💬 Any-Msg → Join Post: <b>{'ON 🟢' if int(rec.get('auto_reply_join_post', 0)) else 'OFF 🔴'}</b>\n"
+        f"📣 Unlimited Broadcast: <b>{'ON 🟢' if int(rec.get('unlimited_broadcast', 0)) else 'OFF 🔴 (2/mo)'}</b>\n"
         f"Last Error: <code>{html_lib.escape(rec.get('last_error') or 'None')}</code>"
         f"</blockquote>"
     )
@@ -7917,6 +7975,29 @@ async def _render_bm_inspector(bot: Bot, chat_id: int, msg_id: Optional[int], ta
         rows.append([
             make_inline_button("🔄 Restart Bot", callback_data=f"o:bm:restart:{target_bid}", style="primary"),
             make_inline_button("👑 Change Admin ID", callback_data=f"o:bm:chg_admin:{target_bid}", style="primary"),
+        ])
+    unlim_j = bool(int(rec.get("unlimited_join_dm", 0)))
+    auto_rep = bool(int(rec.get("auto_reply_join_post", 0)))
+    unlim_bc = bool(int(rec.get("unlimited_broadcast", 0)))
+    rows.append([
+        make_inline_button(
+            f"♾️ Repeat Join DM: {'ON 🟢' if unlim_j else 'OFF 🔴'}",
+            callback_data=f"o:bm:tuj:{target_bid}",
+            style="success" if unlim_j else "danger",
+        ),
+        make_inline_button(
+            f"💬 Any-Msg→Post: {'ON 🟢' if auto_rep else 'OFF 🔴'}",
+            callback_data=f"o:bm:tar:{target_bid}",
+            style="success" if auto_rep else "danger",
+        ),
+    ])
+    if not is_master:
+        rows.append([
+            make_inline_button(
+                f"📣 Unlimited Broadcast: {'ON 🟢' if unlim_bc else 'OFF 🔴 (2/mo)'}",
+                callback_data=f"o:bm:tub:{target_bid}",
+                style="success" if unlim_bc else None,
+            )
         ])
     rows.append([
         make_inline_button("📣 Broadcast on This Bot", callback_data=f"o:bm:bc:{target_bid}", style="success"),
@@ -7992,6 +8073,48 @@ async def cb_bm_restart(callback: CallbackQuery, bot: Bot) -> None:
     tbid = int(callback.data.split(":")[3])  # type: ignore[union-attr]
     ok, msg = await APP.bot_manager.restart_bot(tbid)
     await callback.answer(f"{'🔄 ' if ok else '❌ '}{msg}", show_alert=not ok)
+    if callback.message:
+        await _render_bm_inspector(bot, callback.message.chat.id, callback.message.message_id, tbid, replace_msg=callback.message)
+
+
+@owner_router.callback_query(F.data.startswith("o:bm:tuj:"))
+async def cb_bm_tog_unlim_join(callback: CallbackQuery, bot: Bot) -> None:
+    if not await _require_owner_cb(callback):
+        return
+    tbid = int(callback.data.split(":")[3])  # type: ignore[union-attr]
+    rec = APP.db.get_bot_cached(tbid)
+    if rec:
+        nv = 0 if int(rec.get("unlimited_join_dm", 0)) else 1
+        await APP.db.update_bot_fields(tbid, unlimited_join_dm=nv)
+        await callback.answer(f"♾️ Repeat Join DM {'ON (Unlimited)' if nv else 'OFF (Cooldown)'}")
+    if callback.message:
+        await _render_bm_inspector(bot, callback.message.chat.id, callback.message.message_id, tbid, replace_msg=callback.message)
+
+
+@owner_router.callback_query(F.data.startswith("o:bm:tar:"))
+async def cb_bm_tog_auto_reply(callback: CallbackQuery, bot: Bot) -> None:
+    if not await _require_owner_cb(callback):
+        return
+    tbid = int(callback.data.split(":")[3])  # type: ignore[union-attr]
+    rec = APP.db.get_bot_cached(tbid)
+    if rec:
+        nv = 0 if int(rec.get("auto_reply_join_post", 0)) else 1
+        await APP.db.update_bot_fields(tbid, auto_reply_join_post=nv)
+        await callback.answer(f"💬 Any-Msg → Join Post {'ON' if nv else 'OFF'}")
+    if callback.message:
+        await _render_bm_inspector(bot, callback.message.chat.id, callback.message.message_id, tbid, replace_msg=callback.message)
+
+
+@owner_router.callback_query(F.data.startswith("o:bm:tub:"))
+async def cb_bm_tog_unlim_bc(callback: CallbackQuery, bot: Bot) -> None:
+    if not await _require_owner_cb(callback):
+        return
+    tbid = int(callback.data.split(":")[3])  # type: ignore[union-attr]
+    rec = APP.db.get_bot_cached(tbid)
+    if rec:
+        nv = 0 if int(rec.get("unlimited_broadcast", 0)) else 1
+        await APP.db.update_bot_fields(tbid, unlimited_broadcast=nv)
+        await callback.answer(f"📣 Unlimited Broadcast {'ON' if nv else 'OFF (2/mo limit)'}")
     if callback.message:
         await _render_bm_inspector(bot, callback.message.chat.id, callback.message.message_id, tbid, replace_msg=callback.message)
 
