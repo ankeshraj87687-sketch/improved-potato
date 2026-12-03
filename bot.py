@@ -724,11 +724,8 @@ CallbackQuery.answer = _safe_cb_answer  # type: ignore[assignment]
 # ==============================================================================
 
 DEFAULT_UI_BUTTONS: Dict[str, Tuple[str, Optional[str], Optional[str]]] = {
-    "add_channel": ("➕ Add to Channel", "primary", None),
-    "add_group": ("➕ Add to Group", None, None),
     "create_clone": ("🤖 Create Clone Bot", "primary", None),
     "my_clones": ("📋 My Clone Bots", None, None),
-    "my_channels": ("📢 My Channels", None, None),
     "help_menu": ("📖 Help & Guide", None, None),
     "fsub_verify": ("✅ Verify Membership", "success", None),
     "back": ("◀️ Back", None, None),
@@ -778,11 +775,11 @@ DEFAULT_UI_SCREENS: Dict[str, str] = {
 DEFAULT_DM_TEMPLATES: Dict[str, str] = {
     "start": (
         "👋 <b>Welcome, {first_name}!</b>\n\n"
-        "You are connected to <b>{brand_name}</b>.\n"
+        "Launch your own dedicated <b>Auto-DM Bot</b> on <b>{brand_name}</b> in seconds.\n"
         "<blockquote>"
-        "• Automated Join Request, Start &amp; Leave DMs\n"
-        "• Rich Media, Premium Emojis &amp; Styled Buttons\n"
-        "• Instant Multi-Bot Clone Hosting"
+        "⚡ Instant Join Request, Start &amp; Leave Auto-DMs\n"
+        "✨ Rich Media, Premium Emojis &amp; Styled Buttons\n"
+        "🚀 Ultra-Fast Broadcasts &amp; Live Analytics"
         "</blockquote>"
     ),
     "join_request": (
@@ -882,28 +879,33 @@ class RateLimiter:
 
 
 class AntiSpamShield:
-    """Per-bot, per-user cooldown shield with bounded memory."""
+    """Burst-only anti-flood shield (allows fast normal typing/tapping, blocks >6 msgs in cooldown window)."""
 
-    def __init__(self, max_entries: int = 50000) -> None:
-        self._hits: Dict[Tuple[int, int], float] = {}
+    def __init__(self, max_entries: int = 50000, max_burst: int = 6) -> None:
+        self._hits: Dict[Tuple[int, int], List[float]] = {}
         self._max_entries = max_entries
+        self._max_burst = max_burst
 
     def is_limited(self, bot_id: int, user_id: int, cooldown_sec: int) -> bool:
         if cooldown_sec <= 0:
             return False
         now = time.monotonic()
         key = (bot_id, user_id)
-        last = self._hits.get(key)
-        if last is not None and (now - last) < cooldown_sec:
+        window = max(2.0, float(cooldown_sec))
+        recent = [t for t in self._hits.get(key, []) if (now - t) < window]
+        if len(recent) >= self._max_burst:
+            self._hits[key] = recent
             return True
+        recent.append(now)
         if len(self._hits) >= self._max_entries:
-            self.cleanup(max_age=300.0)
-        self._hits[key] = now
+            self.cleanup(max_age=60.0)
+        self._hits[key] = recent
         return False
 
-    def cleanup(self, max_age: float = 300.0) -> None:
+    def cleanup(self, max_age: float = 60.0) -> None:
         cutoff = time.monotonic() - max_age
-        self._hits = {k: v for k, v in self._hits.items() if v >= cutoff}
+        self._hits = {k: [t for t in v if t >= cutoff] for k, v in self._hits.items()}
+        self._hits = {k: v for k, v in self._hits.items() if v}
 
 
 class LeaveLoopGuard:
@@ -1031,7 +1033,7 @@ class Database:
                 log_channel_id TEXT DEFAULT '',
                 fsub_enabled INTEGER DEFAULT 0,
                 fsub_channels_json TEXT DEFAULT '[]',
-                anti_spam_enabled INTEGER DEFAULT 1,
+                anti_spam_enabled INTEGER DEFAULT 0,
                 anti_spam_cooldown_sec INTEGER DEFAULT 2,
                 support_relay_enabled INTEGER DEFAULT 0,
                 leave_cooldown_sec INTEGER DEFAULT 21600,
@@ -1240,6 +1242,8 @@ class Database:
             cols = {row["name"] for row in await cur.fetchall()}
             if col not in cols:
                 await self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_def}")
+        # Cleanly remove deprecated unused system button keys from existing DBs
+        await self.conn.execute("DELETE FROM ui_buttons WHERE button_key IN ('add_channel', 'add_group', 'my_channels')")
 
     async def preload_caches(self) -> None:
         assert self.conn is not None
@@ -3636,6 +3640,21 @@ class OwnerFlow(StatesGroup):
     gbc_schedule_time = State()
 
 
+def _extract_event_user_id(event: TelegramObject, data: Dict[str, Any]) -> int:
+    efu = data.get("event_from_user")
+    if efu is not None and getattr(efu, "id", None):
+        return int(efu.id)
+    direct = getattr(event, "from_user", None)
+    if direct is not None and getattr(direct, "id", None):
+        return int(direct.id)
+    for attr in ("message", "callback_query", "edited_message", "my_chat_member", "chat_member", "chat_join_request"):
+        sub = getattr(event, attr, None)
+        u = getattr(sub, "from_user", None) if sub is not None else None
+        if u is not None and getattr(u, "id", None):
+            return int(u.id)
+    return 0
+
+
 class BotContextMiddleware(BaseMiddleware):
     """Injects bot_id, bot_record, is_owner, and is_bot_admin into every update."""
 
@@ -3648,8 +3667,7 @@ class BotContextMiddleware(BaseMiddleware):
         bot: Bot = data["bot"]
         bot_id = bot.id
         bot_rec = APP.db.get_bot_cached(bot_id)
-        from_user = getattr(event, "from_user", None)
-        uid = from_user.id if from_user else 0
+        uid = _extract_event_user_id(event, data)
         is_owner = uid == APP.config.owner_id
         is_bot_admin = APP.db.is_bot_admin(bot_id, uid, APP.config.owner_id) if uid else False
 
@@ -3732,9 +3750,12 @@ class UserGateMiddleware(BaseMiddleware):
         bot: Bot = data["bot"]
         bot_id: int = data["bot_id"]
         bot_rec: Dict[str, Any] = data["bot_record"]
-        is_bot_admin: bool = data["is_bot_admin"]
+        is_owner = user.id == APP.config.owner_id
+        is_bot_admin = is_owner or APP.db.is_bot_admin(bot_id, user.id, APP.config.owner_id)
+        data["is_owner"] = is_owner
+        data["is_bot_admin"] = is_bot_admin
 
-        # Touch user (debounced)
+        # Touch user (debounced, non-blocking fast path)
         is_new = await APP.db.touch_user(bot_id, user.id, user.username, user.first_name, source="start")
         data["is_new_user"] = is_new
 
@@ -3750,12 +3771,10 @@ class UserGateMiddleware(BaseMiddleware):
                 await event.answer("🚫 You are banned from using this bot.")
             return None
 
-        # Anti-spam shield
-        if int(bot_rec.get("anti_spam_enabled", 1)) == 1:
+        # Burst-only anti-spam shield (never throttles button clicks or normal fast typing)
+        if isinstance(event, Message) and int(bot_rec.get("anti_spam_enabled", 0)) == 1:
             cd = int(bot_rec.get("anti_spam_cooldown_sec", 2))
             if APP.anti_spam.is_limited(bot_id, user.id, cd):
-                if isinstance(event, CallbackQuery):
-                    await event.answer("⏳ Please slow down a moment.", show_alert=False)
                 return None
 
         # Maintenance mode check
@@ -3864,20 +3883,13 @@ def extract_channel_target_from_message(message: Message) -> Tuple[Optional[Any]
 
 
 def build_master_start_platform_kb(bot_id: int, bot_username: str) -> InlineKeyboardMarkup:
-    add_ch_url = f"https://t.me/{bot_username}?startchannel=true&admin=invite_users+post_messages+manage_chat"
-    add_grp_url = f"https://t.me/{bot_username}?startgroup=true&admin=invite_users+manage_chat"
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [
-                APP.db.ui_btn(bot_id, "add_channel", url=add_ch_url),
-                APP.db.ui_btn(bot_id, "add_group", url=add_grp_url),
-            ],
             [
                 APP.db.ui_btn(bot_id, "create_clone", callback_data="u:clone:start"),
                 APP.db.ui_btn(bot_id, "my_clones", callback_data="u:my_clones:0"),
             ],
             [
-                APP.db.ui_btn(bot_id, "my_channels", callback_data="u:my_channels:0"),
                 APP.db.ui_btn(bot_id, "help_menu", callback_data="u:help"),
             ],
         ]
@@ -3964,7 +3976,7 @@ async def send_user_start_screen(
 user_router = Router(name="user_router")
 
 
-@user_router.message(CommandStart(), F.chat.type == ChatType.PRIVATE)
+@user_router.message(StateFilter("*"), CommandStart(), F.chat.type == ChatType.PRIVATE)
 async def cmd_start(
     message: Message,
     command: CommandObject,
@@ -4004,7 +4016,7 @@ async def cmd_start(
     )
 
 
-@user_router.callback_query(F.data == "u:start")
+@user_router.callback_query(StateFilter("*"), F.data == "u:start")
 async def cb_user_start(
     callback: CallbackQuery,
     state: FSMContext,
@@ -4152,7 +4164,7 @@ async def cb_my_channels(callback: CallbackQuery, bot_id: int, bot_record: Dict[
         txt = "📢 <b>My Connected Channels</b>\n\nNo channels connected yet. Add this bot as Admin to your channel!"
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
-                [APP.db.ui_btn(bot_id, "add_channel", url=add_ch_url)],
+                [make_inline_button("➕ Add to Channel", url=add_ch_url, style="primary")],
                 [APP.db.ui_btn(bot_id, "back", callback_data="u:start")],
             ]
         )
@@ -4179,7 +4191,7 @@ async def cb_my_channels(callback: CallbackQuery, bot_id: int, bot_record: Dict[
         nav.append(make_inline_button("Next ▶️", callback_data=f"u:my_channels:{page + 1}"))
     if nav:
         rows.append(nav)
-    rows.append([APP.db.ui_btn(bot_id, "add_channel", url=add_ch_url)])
+    rows.append([make_inline_button("➕ Add to Channel", url=add_ch_url, style="primary")])
     rows.append([APP.db.ui_btn(bot_id, "back", callback_data="u:start")])
     await safe_edit(callback.message, "\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
@@ -4216,7 +4228,7 @@ async def _open_clone_step1(bot_id: int, bot_record: Dict[str, Any], target_msg:
         await state.update_data(prompt_msg_id=sent.message_id)
 
 
-@user_router.message(Command("create"), F.chat.type == ChatType.PRIVATE)
+@user_router.message(StateFilter("*"), Command("create"), F.chat.type == ChatType.PRIVATE)
 async def cmd_create_clone(message: Message, state: FSMContext, bot_id: int, bot_record: Dict[str, Any]) -> None:
     await _open_clone_step1(bot_id, bot_record, message, state, is_callback=False)
 
@@ -4706,7 +4718,7 @@ async def render_admin_home(
     return await bot.send_message(chat_id, txt, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
-@admin_router.message(Command("admin"), F.chat.type == ChatType.PRIVATE)
+@admin_router.message(StateFilter("*"), Command("admin", "owner"), F.chat.type == ChatType.PRIVATE)
 async def cmd_admin(
     message: Message,
     state: FSMContext,
@@ -4728,7 +4740,7 @@ async def cmd_admin(
     await render_admin_home(bot, bot_id, bot_record, is_owner, chat_id=message.chat.id)
 
 
-@admin_router.callback_query(F.data == "a:home")
+@admin_router.callback_query(StateFilter("*"), F.data == "a:home")
 async def cb_admin_home(
     callback: CallbackQuery,
     state: FSMContext,
@@ -6183,7 +6195,7 @@ async def cb_cms_home(callback: CallbackQuery, state: FSMContext, bot_id: int, i
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                make_inline_button("🔘 Button Editor (28 Buttons)", callback_data="a:cms:btns:0", style="primary"),
+                make_inline_button("🔘 Button Editor", callback_data="a:cms:btns:0", style="primary"),
                 make_inline_button("📄 Screen Text Editor", callback_data="a:cms:screens", style="primary"),
             ],
             [make_inline_button("🎨 Export / Import Button Theme", callback_data="a:cms:theme")],
@@ -6787,7 +6799,7 @@ async def fsm_support_reply(message: Message, state: FSMContext, bot: Bot, bot_i
 
 async def _render_security_menu(bot_id: int, msg: Message) -> None:
     rec = APP.db.get_bot_cached(bot_id) or {}
-    as_on = bool(int(rec.get("anti_spam_enabled", 1)))
+    as_on = bool(int(rec.get("anti_spam_enabled", 0)))
     as_cd = int(rec.get("anti_spam_cooldown_sec", 2))
     sup_on = bool(int(rec.get("support_relay_enabled", 0)))
     ll_cd = int(rec.get("leave_cooldown_sec", 21600))
@@ -6834,7 +6846,7 @@ async def cb_sec_as_tog(callback: CallbackQuery, bot_id: int, is_bot_admin: bool
     if not await _require_admin_cb(callback, is_bot_admin):
         return
     rec = APP.db.get_bot_cached(bot_id) or {}
-    nv = 0 if int(rec.get("anti_spam_enabled", 1)) else 1
+    nv = 0 if int(rec.get("anti_spam_enabled", 0)) else 1
     await APP.db.update_bot_fields(bot_id, anti_spam_enabled=nv)
     await callback.answer(f"Anti-Spam {'ON' if nv else 'OFF'}")
     if callback.message:
@@ -8108,7 +8120,7 @@ async def cb_backup_logs(callback: CallbackQuery, bot: Bot) -> None:
                 pass
 
 
-@owner_router.message(Command("restore"), F.chat.type == ChatType.PRIVATE)
+@owner_router.message(StateFilter("*"), Command("restore"), F.chat.type == ChatType.PRIVATE)
 async def cmd_restore_db(message: Message, bot: Bot, bot_id: int) -> None:
     if message.from_user is None or message.from_user.id != APP.config.owner_id:
         return
