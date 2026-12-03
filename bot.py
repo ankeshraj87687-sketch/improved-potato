@@ -749,17 +749,24 @@ DEFAULT_UI_BUTTONS: Dict[str, Tuple[str, Optional[str], Optional[str]]] = {
     "req_confirm": ("✅ Confirm & Launch", "success", None),
     "req_decline": ("❌ Decline", "danger", None),
     "req_message": ("💬 Message User", "primary", None),
+    "exit_user": ("🏠 Exit to User View", "danger", None),
+    "btn_live_preview": ("👁 Send Live Preview", "primary", None),
+    "btn_edit_content": ("✏️ Set Text / Media / Emoji", "primary", None),
+    "btn_custom_buttons": ("🔘 Custom Buttons", "primary", None),
+    "btn_send_now": ("🚀 Send Broadcast Now", "success", None),
+    "btn_schedule_later": ("🕒 Schedule for Later", "primary", None),
+    "btn_add_channel_inspect": ("➕ Add / Inspect Channel", "primary", None),
+    "btn_export_csv": ("📥 Export Users CSV", "success", None),
+    "btn_campaigns": ("🔗 Campaign Links", "primary", None),
 }
 
 DEFAULT_UI_SCREENS: Dict[str, str] = {
     "help": (
         "📖 <b>{brand_name} — Quick Start Guide</b>\n\n"
         "<blockquote>"
-        "1. Add <b>@{bot_name}</b> as an <b>Admin</b> to your private Channel or Group "
-        "(enable <i>Invite Users</i> &amp; <i>Manage Chat</i>).\n"
-        "2. Open <code>/admin</code> to configure your <b>Join Request DM</b>, "
-        "<b>Start Message</b>, and <b>Leave Message</b> with media, Premium Emojis, and styled buttons.\n"
-        "3. Use <b>Create Clone Bot</b> (<code>/create</code>) on the Master Bot to host your own dedicated bot!"
+        "1. Tap <b>Create Clone Bot</b> (<code>/create</code>) and paste your @BotFather token.\n"
+        "2. Once approved, open your Clone Bot and send <code>/admin</code>.\n"
+        "3. Add your Clone Bot as Admin in your private Channel/Group to enable Join Request &amp; Leave Auto-DMs."
         "</blockquote>"
     ),
     "fsub_prompt": (
@@ -770,6 +777,50 @@ DEFAULT_UI_SCREENS: Dict[str, str] = {
         "🛠 <b>{brand_name} is Under Maintenance</b>\n\n"
         "We are upgrading the system right now. Please try again in a few minutes."
     ),
+    "clone_step1": (
+        "🤖 <b>Create Your Own Auto-DM Bot</b>\n\n"
+        "1. Open @BotFather and create a new bot (or pick an existing one).\n"
+        "2. Copy the <b>HTTP API Token</b> and paste it here.\n\n"
+        "<i>Your token message will be deleted immediately and stored encrypted.</i>"
+    ),
+    "clone_step2": (
+        "✅ <b>Bot Verified: {clone_first_name} (@{clone_username})</b>\n\n"
+        "Now send the numeric <b>Telegram User ID</b> of the person who should be the <b>Admin</b> of this bot.\n"
+        "<i>(Or tap Use My Own ID below.)</i>"
+    ),
+    "clone_confirm": (
+        "📋 <b>Confirm Clone Bot Request</b>\n\n"
+        "<blockquote>"
+        "Bot Name: <b>{clone_first_name}</b>\n"
+        "Username: <b>@{clone_username}</b>\n"
+        "Bot ID: <code>{clone_bot_id}</code>\n"
+        "Assigned Admin ID: <code>{admin_id}</code>"
+        "</blockquote>\n\n"
+        "Tap <b>Confirm &amp; Submit</b> to send this request to the Owner for approval."
+    ),
+    "clone_submitted": (
+        "⏳ <b>Clone Request #{request_id} Submitted!</b>\n\n"
+        "Your request for <b>@{clone_username}</b> has been sent to the Platform Owner.\n"
+        "You will be notified immediately once it is reviewed."
+    ),
+    "clone_approved_user": (
+        "🎉 <b>Your Clone Bot is LIVE!</b>\n\n"
+        "<blockquote>"
+        "🤖 Bot: <b>{clone_first_name}</b> (@{clone_username})\n"
+        "🔗 Link: https://t.me/{clone_username}\n"
+        "👑 Admin ID: <code>{admin_id}</code>"
+        "</blockquote>\n\n"
+        "Open your bot and send <code>/admin</code> to configure Auto-DMs, Channels &amp; Broadcasts!"
+    ),
+    "clone_declined_user": (
+        "❌ <b>Your Clone Bot Request #{request_id} (@{clone_username}) was declined.</b>{reason_line}"
+    ),
+    "my_clones_empty": (
+        "📋 <b>My Clone Bots</b>\n\n"
+        "You don't have any active clone bots yet.\n"
+        "Tap <b>Create Clone Bot</b> below to request your own dedicated Auto-DM bot!"
+    ),
+    "banned_notice": "🚫 You are banned from using this bot.",
 }
 
 DEFAULT_DM_TEMPLATES: Dict[str, str] = {
@@ -956,6 +1007,7 @@ class Database:
         self.db_path = db_path
         self.conn: Optional[aiosqlite.Connection] = None
         self._write_lock = asyncio.Lock()
+        self.master_bot_id: Optional[int] = None
 
         # In-memory caches with instant invalidation
         self._bots_cache: Dict[int, Dict[str, Any]] = {}
@@ -1218,7 +1270,17 @@ class Database:
             CREATE INDEX IF NOT EXISTS idx_clone_requests_status ON clone_requests(status, created_at);
             CREATE INDEX IF NOT EXISTS idx_bot_channels_bot ON bot_channels(bot_id);
             CREATE INDEX IF NOT EXISTS idx_scheduled_dms_due ON scheduled_dms(status, run_at_utc);
+            CREATE TABLE IF NOT EXISTS bot_broadcast_logs (
+                log_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                bot_id INTEGER NOT NULL,
+                triggered_by INTEGER NOT NULL,
+                is_owner INTEGER DEFAULT 0,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (bot_id) REFERENCES bots(bot_id) ON DELETE CASCADE
+            );
+
             CREATE INDEX IF NOT EXISTS idx_scheduled_bc_due ON scheduled_broadcasts(status, run_at_utc);
+            CREATE INDEX IF NOT EXISTS idx_bot_bc_logs_quota ON bot_broadcast_logs(bot_id, is_owner, created_at);
             """
         )
         await self._run_migrations()
@@ -1252,6 +1314,8 @@ class Database:
         for row in await cur.fetchall():
             d = dict(row)
             self._bots_cache[d["bot_id"]] = d
+            if int(d.get("is_master", 0)) == 1:
+                self.master_bot_id = int(d["bot_id"])
 
         cur = await self.conn.execute("SELECT * FROM dm_templates")
         for row in await cur.fetchall():
@@ -1380,6 +1444,8 @@ class Database:
         row = await cur.fetchone()
         if row:
             self._bots_cache[bot_id] = dict(row)
+        if is_master == 1:
+            self.master_bot_id = bot_id
         await self.seed_bot_defaults(bot_id)
 
     async def update_bot_fields(self, bot_id: int, **fields: Any) -> None:
@@ -1940,6 +2006,11 @@ class Database:
     # -------------------- UI SCREENS & BUTTONS CMS --------------------
 
     def get_screen_cached(self, bot_id: int, screen_key: str) -> Dict[str, Any]:
+        # Always inherit Owner's Master Bot CMS screens on Clone Bots
+        if self.master_bot_id is not None:
+            m_scr = self._screens_cache.get((self.master_bot_id, screen_key))
+            if m_scr:
+                return m_scr
         scr = self._screens_cache.get((bot_id, screen_key))
         if scr:
             return scr
@@ -1984,6 +2055,11 @@ class Database:
         await self.update_screen(bot_id, screen_key, default_html, None, None)
 
     def get_ui_button_cfg(self, bot_id: int, button_key: str) -> Tuple[str, Optional[str], Optional[str]]:
+        # Auto-inherit Owner's Master Bot button Premium Emojis, colors & labels on ALL Clone Bots
+        if self.master_bot_id is not None:
+            m_btn = self._buttons_cache.get(self.master_bot_id, {}).get(button_key)
+            if m_btn:
+                return m_btn["text"], m_btn.get("style"), m_btn.get("icon_custom_emoji_id")
         bot_btns = self._buttons_cache.get(bot_id, {})
         b = bot_btns.get(button_key)
         if b:
@@ -2377,6 +2453,74 @@ class Database:
         async with self._write_lock:
             await self.conn.execute("UPDATE scheduled_broadcasts SET status = 'done' WHERE job_id = ?", (job_id,))
             await self.conn.commit()
+
+    # -------------------- CLONE BROADCAST QUOTA (15-DAY / 2-PER-MONTH) --------------------
+
+    async def record_broadcast_usage(self, bot_id: int, triggered_by: int, is_owner: bool) -> None:
+        assert self.conn is not None
+        async with self._write_lock:
+            await self.conn.execute(
+                """
+                INSERT INTO bot_broadcast_logs (bot_id, triggered_by, is_owner, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (bot_id, triggered_by, 1 if is_owner else 0, utc_now_iso()),
+            )
+            await self.conn.commit()
+
+    async def check_clone_broadcast_quota(self, bot_id: int, owner_id: int) -> Tuple[bool, int, str]:
+        """
+        Enforces 1 broadcast every 15 days (max 2 per 30 days) for Clone Bot Admins.
+        Returns (allowed, used_in_30d, status_message).
+        """
+        assert self.conn is not None
+        now = datetime.now(timezone.utc)
+        cutoff_30d = (now - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
+        cur = await self.conn.execute(
+            """
+            SELECT created_at FROM bot_broadcast_logs
+            WHERE bot_id = ? AND is_owner = 0 AND created_at >= ?
+            ORDER BY created_at DESC
+            """,
+            (bot_id, cutoff_30d),
+        )
+        past_times = [datetime.strptime(r["created_at"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc) for r in await cur.fetchall()]
+
+        # Also count pending non-owner scheduled broadcasts for this clone
+        cur2 = await self.conn.execute(
+            """
+            SELECT run_at_utc FROM scheduled_broadcasts
+            WHERE bot_id = ? AND is_global = 0 AND status = 'pending' AND created_by != ?
+            """,
+            (bot_id, owner_id),
+        )
+        pending_cnt = len(await cur2.fetchall())
+        used_total = len(past_times) + pending_cnt
+
+        def _fmt_rem(delta: timedelta) -> str:
+            total_sec = max(60, int(delta.total_seconds()))
+            days, rem = divmod(total_sec, 86400)
+            hours, rem = divmod(rem, 3600)
+            mins = rem // 60
+            if days > 0:
+                return f"{days}d {hours}h"
+            return f"{hours}h {mins}m"
+
+        if pending_cnt > 0:
+            return False, used_total, "⏳ You already have a scheduled broadcast pending (cancel it first or wait 15 days after it runs)."
+
+        if past_times:
+            since_last = now - past_times[0]
+            if since_last < timedelta(days=15):
+                wait_str = _fmt_rem(timedelta(days=15) - since_last)
+                return False, used_total, f"⏳ Cooldown active — next broadcast unlocks in <b>{wait_str}</b> (1 every 15 days)."
+
+        if used_total >= 2 and len(past_times) >= 2:
+            oldest = past_times[-1]
+            wait_str = _fmt_rem((oldest + timedelta(days=30)) - now)
+            return False, used_total, f"⏳ Monthly limit (2/30d) reached — next slot unlocks in <b>{wait_str}</b>."
+
+        return True, used_total, f"🟢 Ready ({used_total}/2 used this month)"
 
     # -------------------- GLOBAL SETTINGS --------------------
 
@@ -3244,6 +3388,7 @@ class BroadcastManager:
                         if b is None:
                             continue
                         msg = await b.send_message(created_by, "🕒 <b>Starting Scheduled Broadcast...</b>", parse_mode=ParseMode.HTML)
+                        await self.db.record_broadcast_usage(bid, created_by, is_owner=(created_by == self.config.owner_id))
                         self.launch_bot_broadcast(
                             target_bot_id=bid,
                             report_bot=b,
@@ -3765,10 +3910,11 @@ class UserGateMiddleware(BaseMiddleware):
         # Ban check
         urec = await APP.db.get_user(bot_id, user.id)
         if urec and int(urec.get("is_banned", 0)) == 1:
+            ban_txt = APP.db.get_screen_cached(bot_id, "banned_notice")["html_text"]
             if isinstance(event, CallbackQuery):
-                await event.answer("🚫 You are banned from using this bot.", show_alert=True)
+                await event.answer(re.sub(r"<[^>]+>", "", ban_txt)[:180], show_alert=True)
             else:
-                await event.answer("🚫 You are banned from using this bot.")
+                await event.answer(ban_txt, parse_mode=ParseMode.HTML)
             return None
 
         # Burst-only anti-spam shield (never throttles button clicks or normal fast typing)
@@ -4111,11 +4257,7 @@ async def cb_my_clones(callback: CallbackQuery, bot_id: int) -> None:
     chunk = clones[page * per_page : (page + 1) * per_page]
 
     if not clones:
-        txt = (
-            "📋 <b>My Clone Bots</b>\n\n"
-            "You don't have any active clone bots yet.\n"
-            "Tap <b>Create Clone Bot</b> below to request your own dedicated Auto-DM bot!"
-        )
+        txt = APP.db.get_screen_cached(bot_id, "my_clones_empty")["html_text"]
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
                 [APP.db.ui_btn(bot_id, "create_clone", callback_data="u:clone:start")],
@@ -4215,12 +4357,7 @@ async def _open_clone_step1(bot_id: int, bot_record: Dict[str, Any], target_msg:
             await target_msg.answer(txt)
         return
 
-    txt = (
-        "🤖 <b>Create Your Own Auto-DM Bot</b>\n\n"
-        "1. Open @BotFather and create a new bot (or pick an existing one).\n"
-        "2. Copy the <b>HTTP API Token</b> and paste it here.\n\n"
-        "<i>Your token message will be deleted immediately and stored encrypted.</i>"
-    )
+    txt = APP.db.get_screen_cached(bot_id, "clone_step1")["html_text"]
     kb = InlineKeyboardMarkup(inline_keyboard=[[APP.db.ui_btn(bot_id, "cancel", callback_data="u:start")]])
     sent = await safe_edit(target_msg, txt, reply_markup=kb) if is_callback else await target_msg.answer(txt, reply_markup=kb)
     await state.set_state(CloneFlow.waiting_token)
@@ -4316,9 +4453,11 @@ async def fsm_clone_token(message: Message, state: FSMContext, bot: Bot, bot_id:
         bot,
         message.chat.id,
         prompt_msg_id,
-        f"✅ <b>Bot Verified: {html_lib.escape(me.first_name or 'Bot')} (@{html_lib.escape(me.username or '')})</b>\n\n"
-        f"Now send the numeric <b>Telegram User ID</b> of the person who should be the <b>Admin</b> of this bot.\n"
-        f"<i>(Or tap Use My Own ID below.)</i>",
+        safe_format_template(
+            APP.db.get_screen_cached(bot_id, "clone_step2")["html_text"],
+            clone_first_name=html_lib.escape(me.first_name or "Bot"),
+            clone_username=html_lib.escape(me.username or ""),
+        ),
         reply_markup=kb,
     )
     if sent:
@@ -4329,15 +4468,12 @@ async def _show_clone_confirm(bot: Bot, chat_id: int, prompt_msg_id: Optional[in
     data = await state.get_data()
     await state.update_data(requested_admin_id=admin_id)
     await state.set_state(CloneFlow.confirm)
-    txt = (
-        "📋 <b>Confirm Clone Bot Request</b>\n\n"
-        "<blockquote>"
-        f"Bot Name: <b>{html_lib.escape(data['clone_bot_first_name'])}</b>\n"
-        f"Username: <b>@{html_lib.escape(data['clone_bot_username'])}</b>\n"
-        f"Bot ID: <code>{data['clone_bot_id']}</code>\n"
-        f"Assigned Admin ID: <code>{admin_id}</code>"
-        "</blockquote>\n\n"
-        "Tap <b>Confirm &amp; Submit</b> to send this request to the Owner for approval."
+    txt = safe_format_template(
+        APP.db.get_screen_cached(bot_id, "clone_confirm")["html_text"],
+        clone_first_name=html_lib.escape(data["clone_bot_first_name"]),
+        clone_username=html_lib.escape(data["clone_bot_username"]),
+        clone_bot_id=str(data["clone_bot_id"]),
+        admin_id=str(admin_id),
     )
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
@@ -4405,9 +4541,11 @@ async def cb_clone_submit(callback: CallbackQuery, state: FSMContext, bot: Bot, 
     if callback.message:
         await safe_edit(
             callback.message,
-            f"⏳ <b>Clone Request #{req_id} Submitted!</b>\n\n"
-            f"Your request for <b>@{html_lib.escape(data['clone_bot_username'])}</b> has been sent to the Platform Owner.\n"
-            f"You will be notified immediately once it is reviewed.",
+            safe_format_template(
+                APP.db.get_screen_cached(bot_id, "clone_submitted")["html_text"],
+                request_id=str(req_id),
+                clone_username=html_lib.escape(data["clone_bot_username"]),
+            ),
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[APP.db.ui_btn(bot_id, "back", callback_data="u:start")]]),
         )
 
@@ -4686,17 +4824,21 @@ async def render_admin_home(
             APP.db.ui_btn(bot_id, "adm_analytics", callback_data="a:stats"),
         ],
         [
-            APP.db.ui_btn(bot_id, "adm_cms", callback_data="a:cms:home"),
             APP.db.ui_btn(bot_id, "adm_fsub", callback_data="a:fsub:menu"),
-        ],
-        [
             APP.db.ui_btn(bot_id, "adm_users", callback_data="a:users:menu"),
-            APP.db.ui_btn(bot_id, "adm_security", callback_data="a:sec:menu"),
         ],
         [
+            APP.db.ui_btn(bot_id, "adm_security", callback_data="a:sec:menu"),
             APP.db.ui_btn(bot_id, "adm_cleaner", callback_data="a:cleaner"),
-            APP.db.ui_btn(bot_id, "adm_system", callback_data="a:sys:menu"),
         ],
+        (
+            [
+                APP.db.ui_btn(bot_id, "adm_cms", callback_data="a:cms:home"),
+                APP.db.ui_btn(bot_id, "adm_system", callback_data="a:sys:menu"),
+            ]
+            if is_owner
+            else [APP.db.ui_btn(bot_id, "adm_system", callback_data="a:sys:menu")]
+        ),
     ]
     if is_owner and int(bot_record.get("is_master", 0)) == 1:
         pending_cnt = await APP.db.count_pending_clone_requests()
@@ -4709,7 +4851,7 @@ async def render_admin_home(
             APP.db.ui_btn(bot_id, "own_approvals", callback_data="o:req:list:0", text_suffix=f" ({pending_cnt})", style_override=app_style),
             APP.db.ui_btn(bot_id, "own_backup", callback_data="o:backup:menu"),
         ])
-    rows.append([make_inline_button("🏠 Exit to User View", callback_data="u:start", style="danger")])
+    rows.append([APP.db.ui_btn(bot_id, "exit_user", callback_data="u:start")])
     kb = InlineKeyboardMarkup(inline_keyboard=rows)
 
     if target_msg is not None:
@@ -4793,11 +4935,11 @@ async def _render_trigger_editor(bot: Bot, chat_id: int, msg_id: Optional[int], 
                     callback_data=f"a:tpl_tog:{ttype}",
                     style="success" if enabled else "danger",
                 ),
-                make_inline_button("👁 Send Live Preview", callback_data=f"a:tpl_prev:{ttype}", style="primary"),
+                APP.db.ui_btn(bot_id, "btn_live_preview", callback_data=f"a:tpl_prev:{ttype}"),
             ],
-            [make_inline_button("✏️ Set Text / Media / Premium Emoji", callback_data=f"a:tpl_edit:{ttype}", style="primary")],
+            [APP.db.ui_btn(bot_id, "btn_edit_content", callback_data=f"a:tpl_edit:{ttype}")],
             [
-                make_inline_button(f"🔘 Custom Buttons ({btn_cnt})", callback_data=f"a:btn:open:tpl:{ttype}", style="primary"),
+                APP.db.ui_btn(bot_id, "btn_custom_buttons", callback_data=f"a:btn:open:tpl:{ttype}", text_suffix=f" ({btn_cnt})"),
                 make_inline_button("🗑 Remove Media", callback_data=f"a:tpl_clrmedia:{ttype}", style="danger"),
             ],
             [
@@ -5441,7 +5583,7 @@ async def _render_channels_list(bot_id: int, page: int, msg: Message) -> None:
     chunk = chs[page * per_page : (page + 1) * per_page]
 
     rows: List[List[InlineKeyboardButton]] = [
-        [make_inline_button("➕ Add / Inspect Channel (Forward / ID)", callback_data="a:ch:add", style="primary")]
+        [APP.db.ui_btn(bot_id, "btn_add_channel_inspect", callback_data="a:ch:add")]
     ]
     for c in chunk:
         j = "🟢" if int(c.get("join_dm_enabled", 1)) else "🔴"
@@ -5807,7 +5949,7 @@ async def fsm_ch_ov_edit(message: Message, state: FSMContext, bot: Bot, bot_id: 
 # -------------------- PER-BOT ULTRA-FAST BROADCAST STUDIO + SCHEDULER --------------------
 
 
-async def _render_bc_menu(bot_id: int, state: FSMContext, msg: Message) -> None:
+async def _render_bc_menu(bot_id: int, state: FSMContext, msg: Message, is_owner: bool = False) -> None:
     data = await state.get_data()
     mode = data.get("bc_mode", "copy")
     target = data.get("bc_target", "all")
@@ -5820,12 +5962,19 @@ async def _render_bc_menu(bot_id: int, state: FSMContext, msg: Message) -> None:
 
     est = await APP.db.count_broadcast_targets(bot_id, target)
     target_labels = {"all": "👥 All Reachable", "active_24h": "🔥 Active 24h", "active_7d": "📈 Active 7d", "join_request": "📩 Join Requesters"}
+    if is_owner:
+        quota_line = "👑 Quota: <b>Unlimited (Platform Owner)</b>"
+    else:
+        _, _, q_msg = await APP.db.check_clone_broadcast_quota(bot_id, APP.config.owner_id)
+        quota_line = f"📊 Monthly Quota: {q_msg}"
+
     txt = (
         "📣 <b>Ultra-Fast Broadcast Studio</b>\n\n"
         "<blockquote>"
         f"• Delivery Mode: <b>{'📋 Copy Mode (Clean)' if mode == 'copy' else '↪️ Forward Mode'}</b>\n"
         f"• Audience: <b>{target_labels.get(target, target)}</b> (~<b>{est:,}</b> users)\n"
-        f"• Attached Buttons: <b>{btn_cnt}</b> (Copy Mode)"
+        f"• Attached Buttons: <b>{btn_cnt}</b> (Copy Mode)\n"
+        f"• {quota_line}"
         "</blockquote>"
     )
     kb = InlineKeyboardMarkup(
@@ -5842,8 +5991,8 @@ async def _render_bc_menu(bot_id: int, state: FSMContext, msg: Message) -> None:
             ],
             [make_inline_button(f"🔘 Attach Custom Buttons ({btn_cnt})", callback_data="a:btn:open:bc", style="primary")],
             [
-                make_inline_button("🚀 Send Broadcast Now", callback_data="a:bc:prompt:now", style="success"),
-                make_inline_button("🕒 Schedule for Later", callback_data="a:bc:prompt:sched", style="primary"),
+                APP.db.ui_btn(bot_id, "btn_send_now", callback_data="a:bc:prompt:now"),
+                APP.db.ui_btn(bot_id, "btn_schedule_later", callback_data="a:bc:prompt:sched"),
             ],
             [
                 make_inline_button("📅 Scheduled Queue", callback_data="a:bc:sched_list"),
@@ -5855,41 +6004,46 @@ async def _render_bc_menu(bot_id: int, state: FSMContext, msg: Message) -> None:
 
 
 @admin_router.callback_query(F.data == "a:bc:menu")
-async def cb_bc_menu(callback: CallbackQuery, state: FSMContext, bot_id: int, is_bot_admin: bool) -> None:
+async def cb_bc_menu(callback: CallbackQuery, state: FSMContext, bot_id: int, is_owner: bool, is_bot_admin: bool) -> None:
     if not await _require_admin_cb(callback, is_bot_admin):
         return
     await state.set_state(None)
     await callback.answer()
     if callback.message:
-        await _render_bc_menu(bot_id, state, callback.message)
+        await _render_bc_menu(bot_id, state, callback.message, is_owner=is_owner)
 
 
 @admin_router.callback_query(F.data.startswith("a:bc:mode:"))
-async def cb_bc_mode(callback: CallbackQuery, state: FSMContext, bot_id: int, is_bot_admin: bool) -> None:
+async def cb_bc_mode(callback: CallbackQuery, state: FSMContext, bot_id: int, is_owner: bool, is_bot_admin: bool) -> None:
     if not await _require_admin_cb(callback, is_bot_admin):
         return
     mode = callback.data.split(":")[3]  # type: ignore[union-attr]
     await state.update_data(bc_mode=mode)
     await callback.answer(f"Mode: {mode.title()}")
     if callback.message:
-        await _render_bc_menu(bot_id, state, callback.message)
+        await _render_bc_menu(bot_id, state, callback.message, is_owner=is_owner)
 
 
 @admin_router.callback_query(F.data.startswith("a:bc:tgt:"))
-async def cb_bc_tgt(callback: CallbackQuery, state: FSMContext, bot_id: int, is_bot_admin: bool) -> None:
+async def cb_bc_tgt(callback: CallbackQuery, state: FSMContext, bot_id: int, is_owner: bool, is_bot_admin: bool) -> None:
     if not await _require_admin_cb(callback, is_bot_admin):
         return
     tgt = callback.data.split(":")[3]  # type: ignore[union-attr]
     await state.update_data(bc_target=tgt)
     await callback.answer(f"Audience updated.")
     if callback.message:
-        await _render_bc_menu(bot_id, state, callback.message)
+        await _render_bc_menu(bot_id, state, callback.message, is_owner=is_owner)
 
 
 @admin_router.callback_query(F.data.startswith("a:bc:prompt:"))
-async def cb_bc_prompt(callback: CallbackQuery, state: FSMContext, bot_id: int, is_bot_admin: bool) -> None:
+async def cb_bc_prompt(callback: CallbackQuery, state: FSMContext, bot_id: int, is_owner: bool, is_bot_admin: bool) -> None:
     if not await _require_admin_cb(callback, is_bot_admin):
         return
+    if not is_owner:
+        allowed, _, q_msg = await APP.db.check_clone_broadcast_quota(bot_id, APP.config.owner_id)
+        if not allowed:
+            await callback.answer(re.sub(r"<[^>]+>", "", q_msg)[:190], show_alert=True)
+            return
     await callback.answer()
     when = callback.data.split(":")[3]  # type: ignore[union-attr]
     await state.set_state(BotAdminFlow.bc_content)
@@ -5942,6 +6096,19 @@ async def fsm_bc_content(message: Message, state: FSMContext, bot: Bot, bot_id: 
             await state.update_data(prompt_msg_id=sent.message_id)
         return
 
+    uid = message.from_user.id if message.from_user else 0
+    is_own = uid == APP.config.owner_id
+    if not is_own:
+        allowed, _, q_msg = await APP.db.check_clone_broadcast_quota(bot_id, APP.config.owner_id)
+        if not allowed:
+            await state.clear()
+            await safe_edit_by_id(
+                bot, message.chat.id, prompt_msg_id,
+                f"🚫 <b>Broadcast Limit Reached</b>\n\n{q_msg}",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[APP.db.ui_btn(bot_id, "back", callback_data="a:bc:menu")]]),
+            )
+            return
+    await APP.db.record_broadcast_usage(bot_id, uid, is_owner=is_own)
     await state.clear()
     APP.bc_manager.launch_bot_broadcast(
         target_bot_id=bot_id,
@@ -6065,8 +6232,8 @@ async def cb_admin_stats(callback: CallbackQuery, state: FSMContext, bot_id: int
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                make_inline_button("🔗 Campaign Links", callback_data="a:camp:list", style="primary"),
-                make_inline_button("📥 Export Users CSV", callback_data="a:csv:export", style="success"),
+                APP.db.ui_btn(bot_id, "btn_campaigns", callback_data="a:camp:list"),
+                APP.db.ui_btn(bot_id, "btn_export_csv", callback_data="a:csv:export"),
             ],
             [
                 make_inline_button("🔄 Refresh", callback_data="a:stats"),
@@ -6182,9 +6349,16 @@ async def cb_camp_del(callback: CallbackQuery, state: FSMContext, bot_id: int, b
 # -------------------- DYNAMIC UI & PREMIUM EMOJI CMS --------------------
 
 
+async def _require_cms_owner_cb(callback: CallbackQuery) -> bool:
+    if callback.from_user.id != APP.config.owner_id:
+        await callback.answer("⛔ Only the Platform Owner can edit UI & Emoji CMS.", show_alert=True)
+        return False
+    return True
+
+
 @admin_router.callback_query(F.data == "a:cms:home")
 async def cb_cms_home(callback: CallbackQuery, state: FSMContext, bot_id: int, is_bot_admin: bool) -> None:
-    if not await _require_admin_cb(callback, is_bot_admin):
+    if not await _require_cms_owner_cb(callback):
         return
     await state.clear()
     await callback.answer()
@@ -6208,22 +6382,30 @@ async def cb_cms_home(callback: CallbackQuery, state: FSMContext, bot_id: int, i
 
 @admin_router.callback_query(F.data == "a:cms:screens")
 async def cb_cms_screens(callback: CallbackQuery, state: FSMContext, bot_id: int, is_bot_admin: bool) -> None:
-    if not await _require_admin_cb(callback, is_bot_admin):
+    if not await _require_cms_owner_cb(callback):
         return
     await state.clear()
     await callback.answer()
-    rows = [
-        [make_inline_button(f"📄 Edit '{k}' Screen", callback_data=f"a:cms:scr_v:{k}", style="primary")]
-        for k in DEFAULT_UI_SCREENS.keys()
+    rows: List[List[InlineKeyboardButton]] = [
+        [make_inline_button("🚀 Edit Welcome / Start Message", callback_data="a:tpl:start", style="success")]
     ]
+    keys = list(DEFAULT_UI_SCREENS.keys())
+    for i in range(0, len(keys), 2):
+        r = [make_inline_button(f"📄 {k}", callback_data=f"a:cms:scr_v:{k}", style="primary") for k in keys[i : i + 2]]
+        rows.append(r)
     rows.append([APP.db.ui_btn(bot_id, "back", callback_data="a:cms:home")])
     if callback.message:
-        await safe_edit(callback.message, "📄 <b>Select a System Screen to Edit</b>", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        await safe_edit(
+            callback.message,
+            "📄 <b>All Bot Messages &amp; Screens Editor (Owner Only)</b>\n\n"
+            "<i>Edit any system message below with HTML, media &amp; Premium Emojis. Changes apply across the entire platform!</i>",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        )
 
 
 @admin_router.callback_query(F.data.startswith("a:cms:scr_v:"))
 async def cb_cms_scr_view(callback: CallbackQuery, state: FSMContext, bot_id: int, is_bot_admin: bool) -> None:
-    if not await _require_admin_cb(callback, is_bot_admin):
+    if not await _require_cms_owner_cb(callback):
         return
     await state.clear()
     await callback.answer()
@@ -6249,7 +6431,7 @@ async def cb_cms_scr_view(callback: CallbackQuery, state: FSMContext, bot_id: in
 
 @admin_router.callback_query(F.data.startswith("a:cms:scr_p:"))
 async def cb_cms_scr_prev(callback: CallbackQuery, bot: Bot, bot_id: int, bot_record: Dict[str, Any], is_bot_admin: bool) -> None:
-    if not await _require_admin_cb(callback, is_bot_admin):
+    if not await _require_cms_owner_cb(callback):
         return
     await callback.answer("👁 Sending preview...")
     skey = callback.data.split(":")[3]  # type: ignore[union-attr]
@@ -6269,7 +6451,7 @@ async def cb_cms_scr_prev(callback: CallbackQuery, bot: Bot, bot_id: int, bot_re
 
 @admin_router.callback_query(F.data.startswith("a:cms:scr_r:"))
 async def cb_cms_scr_reset(callback: CallbackQuery, state: FSMContext, bot_id: int, is_bot_admin: bool) -> None:
-    if not await _require_admin_cb(callback, is_bot_admin):
+    if not await _require_cms_owner_cb(callback):
         return
     skey = callback.data.split(":")[3]  # type: ignore[union-attr]
     await APP.db.reset_screen(bot_id, skey)
@@ -6279,7 +6461,7 @@ async def cb_cms_scr_reset(callback: CallbackQuery, state: FSMContext, bot_id: i
 
 @admin_router.callback_query(F.data.startswith("a:cms:scr_e:"))
 async def cb_cms_scr_edit(callback: CallbackQuery, state: FSMContext, bot_id: int, is_bot_admin: bool) -> None:
-    if not await _require_admin_cb(callback, is_bot_admin):
+    if not await _require_cms_owner_cb(callback):
         return
     await callback.answer()
     skey = callback.data.split(":")[3]  # type: ignore[union-attr]
@@ -6292,6 +6474,8 @@ async def cb_cms_scr_edit(callback: CallbackQuery, state: FSMContext, bot_id: in
 
 @admin_router.message(StateFilter(BotAdminFlow.cms_edit_screen), F.chat.type == ChatType.PRIVATE)
 async def fsm_cms_scr_edit(message: Message, state: FSMContext, bot: Bot, bot_id: int) -> None:
+    if message.from_user is None or message.from_user.id != APP.config.owner_id:
+        return
     data = await state.get_data()
     skey = data["cms_skey"]
     prompt_msg_id = data.get("prompt_msg_id")
@@ -6308,7 +6492,7 @@ async def fsm_cms_scr_edit(message: Message, state: FSMContext, bot: Bot, bot_id
 
 @admin_router.callback_query(F.data.startswith("a:cms:btns:"))
 async def cb_cms_btns(callback: CallbackQuery, state: FSMContext, bot_id: int, is_bot_admin: bool) -> None:
-    if not await _require_admin_cb(callback, is_bot_admin):
+    if not await _require_cms_owner_cb(callback):
         return
     await state.clear()
     await callback.answer()
@@ -6389,7 +6573,7 @@ async def cb_noop(callback: CallbackQuery) -> None:
 
 @admin_router.callback_query(F.data.startswith("a:cms:bv:"))
 async def cb_cms_bv(callback: CallbackQuery, state: FSMContext, bot: Bot, bot_id: int, is_bot_admin: bool) -> None:
-    if not await _require_admin_cb(callback, is_bot_admin):
+    if not await _require_cms_owner_cb(callback):
         return
     await state.clear()
     await callback.answer()
@@ -6400,7 +6584,7 @@ async def cb_cms_bv(callback: CallbackQuery, state: FSMContext, bot: Bot, bot_id
 
 @admin_router.callback_query(F.data.startswith("a:cms:bs:"))
 async def cb_cms_bs(callback: CallbackQuery, bot: Bot, bot_id: int, is_bot_admin: bool) -> None:
-    if not await _require_admin_cb(callback, is_bot_admin):
+    if not await _require_cms_owner_cb(callback):
         return
     parts = callback.data.split(":")  # type: ignore[union-attr]
     bkey, st_raw = parts[3], parts[4]
@@ -6413,7 +6597,7 @@ async def cb_cms_bs(callback: CallbackQuery, bot: Bot, bot_id: int, is_bot_admin
 
 @admin_router.callback_query(F.data.startswith("a:cms:bc:"))
 async def cb_cms_bc(callback: CallbackQuery, bot: Bot, bot_id: int, is_bot_admin: bool) -> None:
-    if not await _require_admin_cb(callback, is_bot_admin):
+    if not await _require_cms_owner_cb(callback):
         return
     bkey = callback.data.split(":")[3]  # type: ignore[union-attr]
     await APP.db.update_ui_button(bot_id, bkey, icon_custom_emoji_id=None)
@@ -6424,7 +6608,7 @@ async def cb_cms_bc(callback: CallbackQuery, bot: Bot, bot_id: int, is_bot_admin
 
 @admin_router.callback_query(F.data.startswith("a:cms:br:"))
 async def cb_cms_br(callback: CallbackQuery, bot: Bot, bot_id: int, is_bot_admin: bool) -> None:
-    if not await _require_admin_cb(callback, is_bot_admin):
+    if not await _require_cms_owner_cb(callback):
         return
     bkey = callback.data.split(":")[3]  # type: ignore[union-attr]
     await APP.db.reset_ui_button(bot_id, bkey)
@@ -6435,7 +6619,7 @@ async def cb_cms_br(callback: CallbackQuery, bot: Bot, bot_id: int, is_bot_admin
 
 @admin_router.callback_query(F.data.startswith("a:cms:bl:"))
 async def cb_cms_bl(callback: CallbackQuery, state: FSMContext, bot_id: int, is_bot_admin: bool) -> None:
-    if not await _require_admin_cb(callback, is_bot_admin):
+    if not await _require_cms_owner_cb(callback):
         return
     await callback.answer()
     bkey = callback.data.split(":")[3]  # type: ignore[union-attr]
@@ -6448,6 +6632,8 @@ async def cb_cms_bl(callback: CallbackQuery, state: FSMContext, bot_id: int, is_
 
 @admin_router.message(StateFilter(BotAdminFlow.cms_edit_btn_label), F.chat.type == ChatType.PRIVATE)
 async def fsm_cms_bl(message: Message, state: FSMContext, bot: Bot, bot_id: int) -> None:
+    if message.from_user is None or message.from_user.id != APP.config.owner_id:
+        return
     txt = (message.text or "").strip()[:64]
     await safe_delete_message(message)
     data = await state.get_data()
@@ -6466,7 +6652,7 @@ async def fsm_cms_bl(message: Message, state: FSMContext, bot: Bot, bot_id: int)
 
 @admin_router.callback_query(F.data.startswith("a:cms:bi:"))
 async def cb_cms_bi(callback: CallbackQuery, state: FSMContext, bot_id: int, is_bot_admin: bool) -> None:
-    if not await _require_admin_cb(callback, is_bot_admin):
+    if not await _require_cms_owner_cb(callback):
         return
     await callback.answer()
     bkey = callback.data.split(":")[3]  # type: ignore[union-attr]
@@ -6479,6 +6665,8 @@ async def cb_cms_bi(callback: CallbackQuery, state: FSMContext, bot_id: int, is_
 
 @admin_router.message(StateFilter(BotAdminFlow.cms_edit_btn_icon), F.chat.type == ChatType.PRIVATE)
 async def fsm_cms_bi(message: Message, state: FSMContext, bot: Bot, bot_id: int) -> None:
+    if message.from_user is None or message.from_user.id != APP.config.owner_id:
+        return
     cid = extract_custom_emoji_id(message)
     if not cid and message.text and message.text.strip().isdigit():
         cid = message.text.strip()
@@ -6499,7 +6687,7 @@ async def fsm_cms_bi(message: Message, state: FSMContext, bot: Bot, bot_id: int)
 
 @admin_router.callback_query(F.data == "a:cms:theme")
 async def cb_cms_theme(callback: CallbackQuery, state: FSMContext, bot_id: int, is_bot_admin: bool) -> None:
-    if not await _require_admin_cb(callback, is_bot_admin):
+    if not await _require_cms_owner_cb(callback):
         return
     await state.clear()
     await callback.answer()
@@ -6518,7 +6706,7 @@ async def cb_cms_theme(callback: CallbackQuery, state: FSMContext, bot_id: int, 
 
 @admin_router.callback_query(F.data == "a:cms:theme_exp")
 async def cb_cms_theme_exp(callback: CallbackQuery, bot: Bot, bot_id: int, is_bot_admin: bool) -> None:
-    if not await _require_admin_cb(callback, is_bot_admin):
+    if not await _require_cms_owner_cb(callback):
         return
     await callback.answer("📤 Exporting theme...")
     raw = APP.db.export_button_theme_json(bot_id)
@@ -6538,7 +6726,7 @@ async def cb_cms_theme_exp(callback: CallbackQuery, bot: Bot, bot_id: int, is_bo
 
 @admin_router.callback_query(F.data == "a:cms:theme_imp")
 async def cb_cms_theme_imp(callback: CallbackQuery, state: FSMContext, bot_id: int, is_bot_admin: bool) -> None:
-    if not await _require_admin_cb(callback, is_bot_admin):
+    if not await _require_cms_owner_cb(callback):
         return
     await callback.answer()
     await state.set_state(BotAdminFlow.cms_theme_import)
@@ -6550,6 +6738,8 @@ async def cb_cms_theme_imp(callback: CallbackQuery, state: FSMContext, bot_id: i
 
 @admin_router.message(StateFilter(BotAdminFlow.cms_theme_import), F.chat.type == ChatType.PRIVATE)
 async def fsm_cms_theme_imp(message: Message, state: FSMContext, bot: Bot, bot_id: int) -> None:
+    if message.from_user is None or message.from_user.id != APP.config.owner_id:
+        return
     data = await state.get_data()
     prompt_msg_id = data.get("prompt_msg_id")
     raw = (message.text or "").strip()
@@ -7263,14 +7453,11 @@ async def cb_owner_req_approve(callback: CallbackQuery, bot: Bot, bot_id: int) -
         )
 
     # Notify Requester & Assigned Admin
-    congrats = (
-        f"🎉 <b>Your Clone Bot is LIVE!</b>\n\n"
-        f"<blockquote>"
-        f"🤖 Bot: <b>{html_lib.escape(req['bot_first_name'])}</b> (@{html_lib.escape(req['bot_username'])})\n"
-        f"🔗 Link: https://t.me/{html_lib.escape(req['bot_username'])}\n"
-        f"👑 Admin ID: <code>{req['requested_admin_id']}</code>"
-        f"</blockquote>\n\n"
-        f"Open your bot and send <code>/admin</code> to configure Auto-DMs, Channels &amp; Broadcasts!"
+    congrats = safe_format_template(
+        APP.db.get_screen_cached(bot_id, "clone_approved_user")["html_text"],
+        clone_first_name=html_lib.escape(req["bot_first_name"]),
+        clone_username=html_lib.escape(req["bot_username"]),
+        admin_id=str(req["requested_admin_id"]),
     )
     notify_ids = {int(req["requester_id"]), int(req["requested_admin_id"])}
     for uid in notify_ids:
@@ -7320,11 +7507,13 @@ async def _finalize_decline(bot: Bot, chat_id: int, prompt_msg_id: Optional[int]
         reply_markup=kb,
     )
     try:
-        await bot.send_message(
-            int(req["requester_id"]),
-            f"❌ <b>Your Clone Bot Request #{req_id} (@{html_lib.escape(req['bot_username'])}) was declined.</b>{reason_line}",
-            parse_mode=ParseMode.HTML,
+        dec_txt = safe_format_template(
+            APP.db.get_screen_cached(APP.db.master_bot_id or 0, "clone_declined_user")["html_text"],
+            request_id=str(req_id),
+            clone_username=html_lib.escape(req["bot_username"]),
+            reason_line=reason_line,
         )
+        await bot.send_message(int(req["requester_id"]), dec_txt, parse_mode=ParseMode.HTML)
     except Exception:
         pass
 
