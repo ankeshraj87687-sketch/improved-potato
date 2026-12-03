@@ -758,6 +758,7 @@ DEFAULT_UI_BUTTONS: Dict[str, Tuple[str, Optional[str], Optional[str]]] = {
     "btn_add_channel_inspect": ("➕ Add / Inspect Channel", "primary", None),
     "btn_export_csv": ("📥 Export Users CSV", "success", None),
     "btn_campaigns": ("🔗 Campaign Links", "primary", None),
+    "support_btn": ("💬 Support", "primary", None),
 }
 
 DEFAULT_UI_SCREENS: Dict[str, str] = {
@@ -1008,6 +1009,7 @@ class Database:
         self.conn: Optional[aiosqlite.Connection] = None
         self._write_lock = asyncio.Lock()
         self.master_bot_id: Optional[int] = None
+        self._support_link_cache: str = ""
 
         # In-memory caches with instant invalidation
         self._bots_cache: Dict[int, Dict[str, Any]] = {}
@@ -1044,6 +1046,8 @@ class Database:
         )
         await self._init_schema()
         await self.preload_caches()
+        for existing_bid in list(self._bots_cache.keys()):
+            await self.seed_bot_defaults(existing_bid)
 
     async def close(self) -> None:
         await self.flush_stats()
@@ -1345,6 +1349,10 @@ class Database:
         cur = await self.conn.execute("SELECT bot_id, user_id FROM bot_admins")
         for row in await cur.fetchall():
             self._admins_cache.setdefault(row["bot_id"], set()).add(row["user_id"])
+
+        cur = await self.conn.execute("SELECT value FROM global_settings WHERE key = 'support_link'")
+        srow = await cur.fetchone()
+        self._support_link_cache = str(srow["value"]).strip() if srow else ""
 
     async def seed_bot_defaults(self, bot_id: int) -> None:
         assert self.conn is not None
@@ -1962,13 +1970,55 @@ class Database:
 
     async def update_template(self, bot_id: int, trigger_type: str, **fields: Any) -> Dict[str, Any]:
         assert self.conn is not None
-        fields["updated_at"] = utc_now_iso()
-        cols = ", ".join(f"{k} = ?" for k in fields.keys())
-        vals = list(fields.values()) + [bot_id, trigger_type]
+        cur_data = dict(self.get_template_cached(bot_id, trigger_type))
+        cur_data.update(fields)
+        now = utc_now_iso()
         async with self._write_lock:
             await self.conn.execute(
-                f"UPDATE dm_templates SET {cols} WHERE bot_id = ? AND trigger_type = ?",
-                vals,
+                """
+                INSERT INTO dm_templates (
+                    bot_id, trigger_type, enabled, html_text, media_file_id, media_type,
+                    buttons_json, delay_sec, auto_delete_sec, disable_web_preview, protect_content,
+                    drip_enabled, drip_delay_sec, drip_html_text, drip_media_file_id, drip_media_type,
+                    drip_buttons_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(bot_id, trigger_type) DO UPDATE SET
+                    enabled = excluded.enabled,
+                    html_text = excluded.html_text,
+                    media_file_id = excluded.media_file_id,
+                    media_type = excluded.media_type,
+                    buttons_json = excluded.buttons_json,
+                    delay_sec = excluded.delay_sec,
+                    auto_delete_sec = excluded.auto_delete_sec,
+                    disable_web_preview = excluded.disable_web_preview,
+                    protect_content = excluded.protect_content,
+                    drip_enabled = excluded.drip_enabled,
+                    drip_delay_sec = excluded.drip_delay_sec,
+                    drip_html_text = excluded.drip_html_text,
+                    drip_media_file_id = excluded.drip_media_file_id,
+                    drip_media_type = excluded.drip_media_type,
+                    drip_buttons_json = excluded.drip_buttons_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    bot_id, trigger_type,
+                    int(cur_data.get("enabled", 1)),
+                    cur_data.get("html_text", ""),
+                    cur_data.get("media_file_id"),
+                    cur_data.get("media_type"),
+                    cur_data.get("buttons_json", "[]"),
+                    int(cur_data.get("delay_sec", 0)),
+                    int(cur_data.get("auto_delete_sec", 0)),
+                    int(cur_data.get("disable_web_preview", 1)),
+                    int(cur_data.get("protect_content", 0)),
+                    int(cur_data.get("drip_enabled", 0)),
+                    int(cur_data.get("drip_delay_sec", 600)),
+                    cur_data.get("drip_html_text", ""),
+                    cur_data.get("drip_media_file_id"),
+                    cur_data.get("drip_media_type"),
+                    cur_data.get("drip_buttons_json", "[]"),
+                    now,
+                ),
             )
             await self.conn.commit()
         cur = await self.conn.execute(
@@ -1980,7 +2030,7 @@ class Database:
             d = dict(row)
             self._templates_cache[(bot_id, trigger_type)] = d
             return d
-        return self.get_template_cached(bot_id, trigger_type)
+        return cur_data
 
     async def reset_template(self, bot_id: int, trigger_type: str) -> Dict[str, Any]:
         return await self.update_template(
@@ -2033,22 +2083,30 @@ class Database:
         media_type: Optional[str] = None,
     ) -> None:
         assert self.conn is not None
+        target_bid = self.master_bot_id if self.master_bot_id is not None else bot_id
+        default_html = DEFAULT_UI_SCREENS.get(screen_key, html_text)
         async with self._write_lock:
             await self.conn.execute(
                 """
-                UPDATE ui_screens SET html_text = ?, media_file_id = ?, media_type = ?
-                WHERE bot_id = ? AND screen_key = ?
+                INSERT INTO ui_screens (bot_id, screen_key, html_text, media_file_id, media_type, default_html_text)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(bot_id, screen_key) DO UPDATE SET
+                    html_text = excluded.html_text,
+                    media_file_id = excluded.media_file_id,
+                    media_type = excluded.media_type
                 """,
-                (html_text, media_file_id, media_type, bot_id, screen_key),
+                (target_bid, screen_key, html_text, media_file_id, media_type, default_html),
             )
             await self.conn.commit()
         cur = await self.conn.execute(
             "SELECT * FROM ui_screens WHERE bot_id = ? AND screen_key = ?",
-            (bot_id, screen_key),
+            (target_bid, screen_key),
         )
         row = await cur.fetchone()
         if row:
-            self._screens_cache[(bot_id, screen_key)] = dict(row)
+            d = dict(row)
+            self._screens_cache[(target_bid, screen_key)] = d
+            self._screens_cache[(bot_id, screen_key)] = d
 
     async def reset_screen(self, bot_id: int, screen_key: str) -> None:
         default_html = DEFAULT_UI_SCREENS.get(screen_key, "")
@@ -2086,7 +2144,8 @@ class Database:
         )
 
     def list_ui_buttons_cached(self, bot_id: int) -> List[Dict[str, Any]]:
-        bot_btns = self._buttons_cache.get(bot_id, {})
+        src_bid = self.master_bot_id if self.master_bot_id is not None else bot_id
+        bot_btns = self._buttons_cache.get(src_bid, {})
         result = []
         for k in DEFAULT_UI_BUTTONS.keys():
             if k in bot_btns:
@@ -2103,21 +2162,36 @@ class Database:
         assert self.conn is not None
         if not fields:
             return
-        cols = ", ".join(f"{k} = ?" for k in fields.keys())
-        vals = list(fields.values()) + [bot_id, button_key]
+        target_bid = self.master_bot_id if self.master_bot_id is not None else bot_id
+        cur_txt, cur_style, cur_icon = self.get_ui_button_cfg(target_bid, button_key)
+        def_txt, def_style, def_icon = DEFAULT_UI_BUTTONS.get(button_key, (button_key, None, None))
+        new_txt = fields.get("text", cur_txt)
+        new_style = fields.get("style", cur_style)
+        new_icon = fields.get("icon_custom_emoji_id", cur_icon)
         async with self._write_lock:
             await self.conn.execute(
-                f"UPDATE ui_buttons SET {cols} WHERE bot_id = ? AND button_key = ?",
-                vals,
+                """
+                INSERT INTO ui_buttons (
+                    bot_id, button_key, text, style, icon_custom_emoji_id,
+                    default_text, default_style, default_icon_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(bot_id, button_key) DO UPDATE SET
+                    text = excluded.text,
+                    style = excluded.style,
+                    icon_custom_emoji_id = excluded.icon_custom_emoji_id
+                """,
+                (target_bid, button_key, new_txt, new_style, new_icon, def_txt, def_style, def_icon),
             )
             await self.conn.commit()
         cur = await self.conn.execute(
             "SELECT * FROM ui_buttons WHERE bot_id = ? AND button_key = ?",
-            (bot_id, button_key),
+            (target_bid, button_key),
         )
         row = await cur.fetchone()
         if row:
-            self._buttons_cache.setdefault(bot_id, {})[button_key] = dict(row)
+            d = dict(row)
+            self._buttons_cache.setdefault(target_bid, {})[button_key] = d
+            self._buttons_cache.setdefault(bot_id, {})[button_key] = d
 
     async def reset_ui_button(self, bot_id: int, button_key: str) -> None:
         t, s, i = DEFAULT_UI_BUTTONS.get(button_key, (button_key, None, None))
@@ -2523,6 +2597,25 @@ class Database:
         return True, used_total, f"🟢 Ready ({used_total}/2 used this month)"
 
     # -------------------- GLOBAL SETTINGS --------------------
+
+    def get_support_url_cached(self, fallback_owner_id: int) -> str:
+        val = (self._support_link_cache or "").strip()
+        if val:
+            return val
+        return f"tg://user?id={fallback_owner_id}"
+
+    async def set_support_link(self, raw_input: str) -> str:
+        raw = (raw_input or "").strip()
+        if not raw:
+            normalized = ""
+        elif raw.startswith("https://") or raw.startswith("http://") or raw.startswith("tg://"):
+            normalized = raw
+        else:
+            uname = raw.lstrip("@").strip()
+            normalized = f"https://t.me/{uname}" if uname else ""
+        await self.set_global_setting("support_link", normalized)
+        self._support_link_cache = normalized
+        return normalized
 
     async def get_global_setting(self, key: str, default: str = "") -> str:
         assert self.conn is not None
@@ -3763,6 +3856,7 @@ class BotAdminFlow(StatesGroup):
     cms_edit_btn_label = State()
     cms_edit_btn_icon = State()
     cms_theme_import = State()
+    cms_edit_support_link = State()
     fsub_add_channel = State()
     user_search = State()
     support_reply = State()
@@ -4029,6 +4123,7 @@ def extract_channel_target_from_message(message: Message) -> Tuple[Optional[Any]
 
 
 def build_master_start_platform_kb(bot_id: int, bot_username: str) -> InlineKeyboardMarkup:
+    support_url = APP.db.get_support_url_cached(APP.config.owner_id)
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -4037,6 +4132,9 @@ def build_master_start_platform_kb(bot_id: int, bot_username: str) -> InlineKeyb
             ],
             [
                 APP.db.ui_btn(bot_id, "help_menu", callback_data="u:help"),
+            ],
+            [
+                APP.db.ui_btn(bot_id, "support_btn", url=support_url),
             ],
         ]
     )
@@ -6362,9 +6460,11 @@ async def cb_cms_home(callback: CallbackQuery, state: FSMContext, bot_id: int, i
         return
     await state.clear()
     await callback.answer()
+    cur_sup = APP.db.get_support_url_cached(APP.config.owner_id)
     txt = (
-        "🎨 <b>UI &amp; Premium Emoji CMS</b>\n\n"
-        "Customize every system screen and every Bot API 9.4+ button label, color style, and Premium Custom Emoji icon."
+        "🎨 <b>UI &amp; Premium Emoji CMS (Owner Only)</b>\n\n"
+        "Customize every system screen, every Bot API 9.4+ button label, color style, Premium Custom Emoji icon, and Support redirect link.\n\n"
+        f"💬 Current Support Link: <code>{html_lib.escape(cur_sup)}</code>"
     )
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
@@ -6372,12 +6472,78 @@ async def cb_cms_home(callback: CallbackQuery, state: FSMContext, bot_id: int, i
                 make_inline_button("🔘 Button Editor", callback_data="a:cms:btns:0", style="primary"),
                 make_inline_button("📄 Screen Text Editor", callback_data="a:cms:screens", style="primary"),
             ],
-            [make_inline_button("🎨 Export / Import Button Theme", callback_data="a:cms:theme")],
+            [
+                make_inline_button("💬 Set Support Username / Link", callback_data="a:cms:sup_link", style="success"),
+                make_inline_button("🎨 Theme Export / Import", callback_data="a:cms:theme"),
+            ],
             [APP.db.ui_btn(bot_id, "back", callback_data="a:home")],
         ]
     )
     if callback.message:
         await safe_edit(callback.message, txt, reply_markup=kb)
+
+
+@admin_router.callback_query(F.data == "a:cms:sup_link")
+async def cb_cms_sup_link(callback: CallbackQuery, state: FSMContext, bot_id: int, is_bot_admin: bool) -> None:
+    if not await _require_cms_owner_cb(callback):
+        return
+    await callback.answer()
+    await state.set_state(BotAdminFlow.cms_edit_support_link)
+    cur_sup = APP.db.get_support_url_cached(APP.config.owner_id)
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [make_inline_button("♻️ Reset to Owner ID", callback_data="a:cms:sup_reset", style="danger")],
+            [APP.db.ui_btn(bot_id, "cancel", callback_data="a:cms:home")],
+        ]
+    )
+    if callback.message:
+        sent = await safe_edit(
+            callback.message,
+            f"💬 <b>Set Support Button Redirect</b>\n\n"
+            f"Current: <code>{html_lib.escape(cur_sup)}</code>\n\n"
+            f"Send your Telegram <code>@username</code> (e.g. <code>@YourUsername</code>) or full link (<code>https://t.me/...</code>).\n"
+            f"<i>To change the button's label, color, or Premium Emoji, edit <code>support_btn</code> in Button Editor.</i>",
+            reply_markup=kb,
+        )
+        await state.update_data(prompt_msg_id=sent.message_id if sent else callback.message.message_id)
+
+
+@admin_router.callback_query(F.data == "a:cms:sup_reset")
+async def cb_cms_sup_reset(callback: CallbackQuery, state: FSMContext, bot_id: int, is_bot_admin: bool) -> None:
+    if not await _require_cms_owner_cb(callback):
+        return
+    await state.clear()
+    await APP.db.set_support_link("")
+    await callback.answer("♻️ Reset to Owner ID!")
+    await cb_cms_home(callback, state, bot_id, is_bot_admin)
+
+
+@admin_router.message(StateFilter(BotAdminFlow.cms_edit_support_link), F.chat.type == ChatType.PRIVATE)
+async def fsm_cms_sup_link(message: Message, state: FSMContext, bot: Bot, bot_id: int) -> None:
+    if message.from_user is None or message.from_user.id != APP.config.owner_id:
+        return
+    raw = (message.text or "").strip()
+    await safe_delete_message(message)
+    data = await state.get_data()
+    prompt_msg_id = data.get("prompt_msg_id")
+    if not raw or " " in raw:
+        kb = InlineKeyboardMarkup(inline_keyboard=[[APP.db.ui_btn(bot_id, "cancel", callback_data="a:cms:home")]])
+        sent = await safe_edit_by_id(
+            bot, message.chat.id, prompt_msg_id,
+            "❌ Send a valid <code>@username</code> or <code>https://t.me/...</code> link (no spaces).",
+            reply_markup=kb,
+        )
+        if sent:
+            await state.update_data(prompt_msg_id=sent.message_id)
+        return
+    saved_url = await APP.db.set_support_link(raw)
+    await state.clear()
+    kb = InlineKeyboardMarkup(inline_keyboard=[[APP.db.ui_btn(bot_id, "back", callback_data="a:cms:home")]])
+    await safe_edit_by_id(
+        bot, message.chat.id, prompt_msg_id,
+        f"✅ <b>Support Link Saved!</b>\n\nTapping the Support button on <code>/start</code> will now redirect users to:\n<code>{html_lib.escape(saved_url)}</code>",
+        reply_markup=kb,
+    )
 
 
 @admin_router.callback_query(F.data == "a:cms:screens")
